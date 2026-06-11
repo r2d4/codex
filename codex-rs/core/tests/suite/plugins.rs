@@ -87,11 +87,12 @@ fn write_plugin_mcp_plugin(home: &TempDir, command: &str) {
 
 fn write_plugin_app_plugin(home: &TempDir) {
     let plugin_root = write_sample_plugin_manifest_and_config(home);
+    // Match the MCP server name so ChatGPT auth exercises App-over-MCP conflict resolution.
     std::fs::write(
         plugin_root.join(".app.json"),
         r#"{
   "apps": {
-    "calendar": {
+    "sample": {
       "id": "calendar"
     }
   }
