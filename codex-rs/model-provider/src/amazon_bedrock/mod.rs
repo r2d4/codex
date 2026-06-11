@@ -19,6 +19,7 @@ use codex_protocol::error::Result;
 use codex_protocol::openai_models::ModelsResponse;
 
 use crate::provider::ModelProvider;
+use crate::provider::ModelProviderFuture;
 use crate::provider::ProviderAccountResult;
 use crate::provider::ProviderAccountState;
 use crate::provider::ProviderCapabilities;
@@ -50,7 +51,6 @@ impl AmazonBedrockModelProvider {
     }
 }
 
-#[async_trait::async_trait]
 impl ModelProvider for AmazonBedrockModelProvider {
     fn info(&self) -> &ModelProviderInfo {
         &self.info
@@ -80,8 +80,8 @@ impl ModelProvider for AmazonBedrockModelProvider {
         None
     }
 
-    async fn auth(&self) -> Option<CodexAuth> {
-        None
+    fn auth(&self) -> ModelProviderFuture<'_, Option<CodexAuth>> {
+        Box::pin(async { None })
     }
 
     fn account_state(&self) -> ProviderAccountResult {
@@ -91,18 +91,20 @@ impl ModelProvider for AmazonBedrockModelProvider {
         })
     }
 
-    async fn api_provider(&self) -> Result<Provider> {
-        let mut api_provider_info = self.info.clone();
-        api_provider_info.base_url = Some(runtime_base_url(&self.aws).await?);
-        api_provider_info.to_api_provider(/*auth_mode*/ None)
+    fn api_provider(&self) -> ModelProviderFuture<'_, Result<Provider>> {
+        Box::pin(async move {
+            let mut api_provider_info = self.info.clone();
+            api_provider_info.base_url = Some(runtime_base_url(&self.aws).await?);
+            api_provider_info.to_api_provider(/*auth_mode*/ None)
+        })
     }
 
-    async fn runtime_base_url(&self) -> Result<Option<String>> {
-        Ok(Some(runtime_base_url(&self.aws).await?))
+    fn runtime_base_url(&self) -> ModelProviderFuture<'_, Result<Option<String>>> {
+        Box::pin(async move { Ok(Some(runtime_base_url(&self.aws).await?)) })
     }
 
-    async fn api_auth(&self) -> Result<SharedAuthProvider> {
-        resolve_provider_auth(&self.aws).await
+    fn api_auth(&self) -> ModelProviderFuture<'_, Result<SharedAuthProvider>> {
+        Box::pin(async move { resolve_provider_auth(&self.aws).await })
     }
 
     fn models_manager(
