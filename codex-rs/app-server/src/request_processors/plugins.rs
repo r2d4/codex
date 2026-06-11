@@ -166,6 +166,59 @@ fn remote_installed_plugin_visible_marketplaces(config: &Config) -> Vec<&'static
     marketplaces
 }
 
+fn plugin_mcp_servers_needing_oauth_for_install(
+    config: &Config,
+    auth: Option<&CodexAuth>,
+    mut plugin_mcp_servers: HashMap<String, McpServerConfig>,
+    plugin_app_declarations: &[codex_plugin::AppDeclaration],
+) -> HashMap<String, McpServerConfig> {
+    if plugin_mcp_servers.is_empty() || plugin_app_declarations.is_empty() {
+        return plugin_mcp_servers;
+    }
+
+    if !config
+        .features
+        .apps_enabled_for_auth(auth.is_some_and(CodexAuth::is_chatgpt_auth))
+    {
+        return plugin_mcp_servers;
+    }
+
+    let plugin_apps = codex_plugin::app_connector_ids_from_declarations(plugin_app_declarations);
+    let allowed_app_connector_ids =
+        connectors::connectors_for_plugin_apps(Vec::new(), &plugin_apps)
+            .into_iter()
+            .map(|connector| connector.id)
+            .collect::<HashSet<_>>();
+    if allowed_app_connector_ids.is_empty() {
+        return plugin_mcp_servers;
+    }
+
+    let app_declaration_names = plugin_app_declarations
+        .iter()
+        .filter(|app| allowed_app_connector_ids.contains(app.connector_id.0.as_str()))
+        .map(|app| app.name.as_str())
+        .collect::<HashSet<_>>();
+    plugin_mcp_servers.retain(|name, _| !app_declaration_names.contains(name.as_str()));
+    plugin_mcp_servers
+}
+
+fn extend_plugin_apps(
+    plugin_apps: &mut Vec<codex_plugin::AppConnectorId>,
+    app_ids: impl IntoIterator<Item = String>,
+) {
+    let mut seen = plugin_apps
+        .iter()
+        .map(|app| app.0.clone())
+        .collect::<HashSet<_>>();
+    plugin_apps.extend(app_ids.into_iter().filter_map(|app_id| {
+        if seen.insert(app_id.clone()) {
+            Some(codex_plugin::AppConnectorId(app_id))
+        } else {
+            None
+        }
+    }));
+}
+
 fn filter_openai_curated_installed_conflicts(
     marketplaces: &mut Vec<PluginMarketplaceEntry>,
     prefer_remote_curated_conflicts: bool,
@@ -1435,16 +1488,20 @@ impl PluginRequestProcessor {
 
         self.on_effective_plugins_changed();
 
-        let plugin_mcp_servers = load_plugin_mcp_servers(result.installed_path.as_path()).await;
+        let plugin_app_declarations = load_plugin_apps(result.installed_path.as_path()).await;
+        let plugin_apps =
+            codex_plugin::app_connector_ids_from_declarations(&plugin_app_declarations);
+        let plugin_mcp_servers = plugin_mcp_servers_needing_oauth_for_install(
+            &config,
+            auth.as_ref(),
+            load_plugin_mcp_servers(result.installed_path.as_path()).await,
+            &plugin_app_declarations,
+        );
         if !plugin_mcp_servers.is_empty() {
             self.start_plugin_mcp_oauth_logins(&config, plugin_mcp_servers)
                 .await;
         }
 
-        let plugin_app_declarations = load_plugin_apps(result.installed_path.as_path()).await;
-        let plugin_apps =
-            codex_plugin::app_connector_ids_from_declarations(&plugin_app_declarations);
-        let auth = self.auth_manager.auth().await;
         let apps_needing_auth = self
             .plugin_apps_needing_auth_for_install(
                 &config,
@@ -1553,62 +1610,70 @@ impl PluginRequestProcessor {
         self.analytics_events_client
             .track_plugin_installed(plugin_metadata);
 
-        let plugin_mcp_servers = load_plugin_mcp_servers(result.installed_path.as_path()).await;
+        let plugin_app_declarations = load_plugin_apps(result.installed_path.as_path()).await;
+        let mut plugin_apps =
+            codex_plugin::app_connector_ids_from_declarations(&plugin_app_declarations);
+        extend_plugin_apps(&mut plugin_apps, remote_detail.app_ids.clone());
+        if let Some(app_ids_needing_auth) = install_result.app_ids_needing_auth.as_ref() {
+            extend_plugin_apps(&mut plugin_apps, app_ids_needing_auth.clone());
+        }
+        let plugin_mcp_servers = plugin_mcp_servers_needing_oauth_for_install(
+            &config,
+            auth.as_ref(),
+            load_plugin_mcp_servers(result.installed_path.as_path()).await,
+            &plugin_app_declarations,
+        );
         if !plugin_mcp_servers.is_empty() {
             self.start_plugin_mcp_oauth_logins(&config, plugin_mcp_servers)
                 .await;
         }
 
         let is_chatgpt_auth = auth.as_ref().is_some_and(CodexAuth::is_chatgpt_auth);
-        let apps_needing_auth = if let Some(app_ids_needing_auth) =
-            install_result.app_ids_needing_auth
-        {
-            if app_ids_needing_auth.is_empty()
-                || !config.features.apps_enabled_for_auth(is_chatgpt_auth)
-            {
-                Vec::new()
+        let apps_needing_auth =
+            if let Some(app_ids_needing_auth) = install_result.app_ids_needing_auth {
+                if app_ids_needing_auth.is_empty()
+                    || !config.features.apps_enabled_for_auth(is_chatgpt_auth)
+                {
+                    Vec::new()
+                } else {
+                    let plugin_apps = app_ids_needing_auth
+                        .into_iter()
+                        .map(codex_plugin::AppConnectorId)
+                        .collect::<Vec<_>>();
+                    let app_category_by_id = remote_detail
+                        .app_manifest
+                        .as_ref()
+                        .map(plugin_app_category_by_id_from_value)
+                        .unwrap_or_default();
+                    let all_connectors = connectors::list_cached_all_connectors(&config)
+                        .await
+                        .unwrap_or_default();
+                    connectors::connectors_for_plugin_apps(all_connectors, &plugin_apps)
+                        .into_iter()
+                        .map(|connector| {
+                            let category = app_category_by_id
+                                .get(&connector.id)
+                                .cloned()
+                                .or_else(|| connector.category());
+                            AppSummary {
+                                category,
+                                id: connector.id,
+                                name: connector.name,
+                                description: connector.description,
+                                install_url: connector.install_url,
+                            }
+                        })
+                        .collect()
+                }
             } else {
-                let plugin_apps = app_ids_needing_auth
-                    .into_iter()
-                    .map(codex_plugin::AppConnectorId)
-                    .collect::<Vec<_>>();
-                let app_category_by_id = remote_detail
-                    .app_manifest
-                    .as_ref()
-                    .map(plugin_app_category_by_id_from_value)
-                    .unwrap_or_default();
-                let all_connectors = connectors::list_cached_all_connectors(&config)
-                    .await
-                    .unwrap_or_default();
-                connectors::connectors_for_plugin_apps(all_connectors, &plugin_apps)
-                    .into_iter()
-                    .map(|connector| {
-                        let category = app_category_by_id
-                            .get(&connector.id)
-                            .cloned()
-                            .or_else(|| connector.category());
-                        AppSummary {
-                            category,
-                            id: connector.id,
-                            name: connector.name,
-                            description: connector.description,
-                            install_url: connector.install_url,
-                        }
-                    })
-                    .collect()
-            }
-        } else {
-            let plugin_app_declarations = load_plugin_apps(result.installed_path.as_path()).await;
-            let plugin_apps =
-                codex_plugin::app_connector_ids_from_declarations(&plugin_app_declarations);
-            self.plugin_apps_needing_auth_for_install(
-                &config,
-                is_chatgpt_auth,
-                &result.plugin_id.as_key(),
-                &plugin_apps,
-            )
-            .await
-        };
+                self.plugin_apps_needing_auth_for_install(
+                    &config,
+                    is_chatgpt_auth,
+                    &result.plugin_id.as_key(),
+                    &plugin_apps,
+                )
+                .await
+            };
 
         Ok(PluginInstallResponse {
             auth_policy: remote_detail.summary.auth_policy,
