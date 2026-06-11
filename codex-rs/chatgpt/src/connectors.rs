@@ -80,16 +80,23 @@ pub async fn list_cached_all_connectors(config: &Config) -> Option<Vec<AppInfo>>
     let auth = connector_auth(config).await.ok()?;
     let cache_context = connector_directory_cache_context(config, &auth);
     let connectors = codex_connectors::cached_directory_connectors(&cache_context)?;
-    let connectors = merge_plugin_connectors(
+    Some(merge_and_filter_plugin_connectors(connectors, Vec::new()))
+}
+
+pub async fn list_cached_all_connectors_with_plugins_manager(
+    config: &Config,
+    plugins_manager: &PluginsManager,
+) -> Option<Vec<AppInfo>> {
+    if !apps_enabled(config).await {
+        return Some(Vec::new());
+    }
+
+    let auth = connector_auth(config).await.ok()?;
+    let cache_context = connector_directory_cache_context(config, &auth);
+    let connectors = codex_connectors::cached_directory_connectors(&cache_context)?;
+    Some(merge_and_filter_plugin_connectors(
         connectors,
-        plugin_apps_for_config(config)
-            .await
-            .into_iter()
-            .map(|connector_id| connector_id.0),
-    );
-    Some(filter_disallowed_connectors(
-        connectors,
-        originator().value.as_str(),
+        plugin_apps_for_config(config, plugins_manager).await,
     ))
 }
 
@@ -116,16 +123,36 @@ pub async fn list_all_connectors_with_options(
         },
     )
     .await?;
-    let connectors = merge_plugin_connectors(
-        connectors,
-        plugin_apps_for_config(config)
+    Ok(merge_and_filter_plugin_connectors(connectors, Vec::new()))
+}
+
+pub async fn list_all_connectors_with_options_and_plugins_manager(
+    config: &Config,
+    force_refetch: bool,
+    plugins_manager: &PluginsManager,
+) -> anyhow::Result<Vec<AppInfo>> {
+    if !apps_enabled(config).await {
+        return Ok(Vec::new());
+    }
+    let auth = connector_auth(config).await?;
+    let cache_context = connector_directory_cache_context(config, &auth);
+    let connectors = codex_connectors::list_all_connectors_with_options(
+        cache_context,
+        auth.is_workspace_account(),
+        force_refetch,
+        |path| async move {
+            chatgpt_get_request_with_timeout::<DirectoryListResponse>(
+                config,
+                path,
+                Some(DIRECTORY_CONNECTORS_TIMEOUT),
+            )
             .await
-            .into_iter()
-            .map(|connector_id| connector_id.0),
-    );
-    Ok(filter_disallowed_connectors(
+        },
+    )
+    .await?;
+    Ok(merge_and_filter_plugin_connectors(
         connectors,
-        originator().value.as_str(),
+        plugin_apps_for_config(config, plugins_manager).await,
     ))
 }
 
@@ -144,12 +171,26 @@ fn connector_directory_cache_context(
     )
 }
 
-async fn plugin_apps_for_config(config: &Config) -> Vec<AppConnectorId> {
+async fn plugin_apps_for_config(
+    config: &Config,
+    plugins_manager: &PluginsManager,
+) -> Vec<AppConnectorId> {
     let plugins_input = config.plugins_config_input();
-    PluginsManager::new(config.codex_home.to_path_buf())
+    plugins_manager
         .plugins_for_config(&plugins_input)
         .await
         .effective_apps()
+}
+
+fn merge_and_filter_plugin_connectors(
+    connectors: Vec<AppInfo>,
+    plugin_apps: Vec<AppConnectorId>,
+) -> Vec<AppInfo> {
+    let connectors = merge_plugin_connectors(
+        connectors,
+        plugin_apps.into_iter().map(|connector_id| connector_id.0),
+    );
+    filter_disallowed_connectors(connectors, originator().value.as_str())
 }
 
 pub fn connectors_for_plugin_apps(
@@ -199,8 +240,14 @@ pub fn merge_connectors_with_accessible(
 mod tests {
     use super::*;
     use codex_connectors::metadata::connector_install_url;
+    use codex_core::config::ConfigBuilder;
+    use codex_core::config::ConfigOverrides;
+    use codex_core::config::LoaderOverrides;
     use codex_plugin::AppConnectorId;
     use pretty_assertions::assert_eq;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
 
     fn app(id: &str) -> AppInfo {
         AppInfo {
@@ -236,6 +283,78 @@ mod tests {
             is_enabled: true,
             plugin_display_names: Vec::new(),
         }
+    }
+
+    fn write_file(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().expect("file should have a parent")).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn write_plugin_app_fixture(codex_home: &Path) {
+        let plugin_root = codex_home
+            .join("plugins/cache")
+            .join("test")
+            .join("sample")
+            .join("local");
+        write_file(
+            &plugin_root.join(".codex-plugin/plugin.json"),
+            r#"{"name":"sample"}"#,
+        );
+        write_file(
+            &plugin_root.join(".app.json"),
+            r#"{"apps":{"sample":{"id":"connector_sample"}}}"#,
+        );
+    }
+
+    async fn build_plugin_app_config(codex_home: &Path) -> Config {
+        write_file(
+            &codex_home.join("config.toml"),
+            r#"[features]
+plugins = true
+apps = true
+
+[plugins."sample@test"]
+enabled = true
+"#,
+        );
+
+        ConfigBuilder::default()
+            .codex_home(codex_home.to_path_buf())
+            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+            .harness_overrides(ConfigOverrides {
+                cwd: Some(codex_home.to_path_buf()),
+                ..ConfigOverrides::default()
+            })
+            .build()
+            .await
+            .expect("test config should load")
+    }
+
+    #[tokio::test]
+    async fn plugin_apps_for_config_uses_auth_projection() {
+        let tmp = TempDir::new().unwrap();
+        write_plugin_app_fixture(tmp.path());
+        let config = build_plugin_app_config(tmp.path()).await;
+
+        let chatgpt_auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+        let chatgpt_plugins_manager = PluginsManager::new_with_auth_mode(
+            tmp.path().to_path_buf(),
+            Some(chatgpt_auth.api_auth_mode()),
+        );
+        assert_eq!(
+            plugin_apps_for_config(&config, &chatgpt_plugins_manager).await,
+            vec![AppConnectorId("connector_sample".to_string())]
+        );
+
+        let api_key_auth = CodexAuth::from_api_key("test-api-key");
+        let api_key_plugins_manager = PluginsManager::new_with_auth_mode(
+            tmp.path().to_path_buf(),
+            Some(api_key_auth.api_auth_mode()),
+        );
+        assert_eq!(
+            plugin_apps_for_config(&config, &api_key_plugins_manager).await,
+            Vec::<AppConnectorId>::new()
+        );
     }
 
     #[test]
